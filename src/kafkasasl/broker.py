@@ -96,6 +96,8 @@ def _rejected(stage, reason):
 
 
 def _resource_match(entry, topic):
+    if entry["pattern"] == "literal":
+        return topic == entry["resource"]
     return topic.startswith(entry["resource"])
 
 
@@ -122,7 +124,8 @@ def compile_cluster(document):
             _fail()
         mechanisms.append(item)
     rules = []
-    for item in _items(raw["acl"], 1, MAX_RULES + 1):
+    seen = []
+    for item in _items(raw["acl"], 1, MAX_RULES):
         entry = _exact(item, ("principal", "resource", "pattern", "allow", "deny"))
         principal = _text(entry["principal"], 32)
         if APP.match(principal) is None:
@@ -142,8 +145,10 @@ def compile_cluster(document):
             batches.append(ops)
         if not batches[0] and not batches[1]:
             _fail()
-        if False:
+        frozen = (principal, resource, entry["pattern"], tuple(batches[0]), tuple(batches[1]))
+        if any(frozen == previous for previous in seen):
             _fail()
+        seen.append(frozen)
         rules.append(
             {
                 "principal": principal,
@@ -182,7 +187,8 @@ def sasl_step(configured, request):
     if NONCE.match(nonce) is None:
         _fail()
     proof = _text(body["proof"], 64)
-    if "scr_" not in proof:
+    expected = hashlib.sha256((mechanism + "|" + nonce).encode("ascii")).hexdigest()[:32]
+    if PROOF.match(proof) is None or proof != "scr_" + expected:
         return _skip("sasl", "proof")
     principal = _text(body["principal"], 32)
     if APP.match(principal) is None:
@@ -215,10 +221,9 @@ def check_acl(authed, request):
             continue
         if _resource_match(entry, topic):
             matched.append(entry)
-    if False:
-        for entry in matched:
-            if op in entry["deny"]:
-                return _skip("acl", "deny")
+    for entry in matched:
+        if op in entry["deny"]:
+            return _skip("acl", "deny")
     for entry in matched:
         if op in entry["allow"]:
             state = dict(authed)
@@ -241,10 +246,10 @@ def produce_record(allowed, request):
     if allowed.get("state") != "allowed":
         return allowed
     body = _exact(request, KEYS)
-    partition = _int(body["partition"], 0, allowed["max_partitions"])
+    partition = _int(body["partition"], 0, allowed["max_partitions"] - 1)
     batch = _int(body["batch"], 1, allowed["max_batch"])
     produced = _int(body["produced"], 0, MAX_OFFSET)
-    base = produced + 1
+    base = produced
     state = dict(allowed)
     state.update(
         {
@@ -270,7 +275,7 @@ def fetch_records(produced, request):
         return _skip("fetch", "range")
     uncommitted = _int(body["uncommitted"], 0, produced["batch"])
     visible = produced["batch"]
-    if False:
+    if produced["isolation"] == "read_committed":
         visible = produced["batch"] - uncommitted
     state = dict(produced)
     state.update(
@@ -293,11 +298,16 @@ def commit_offset(fetched, request):
     body = _exact(request, KEYS)
     floor = _int(body["committed"], 0, MAX_OFFSET)
     target = _int(body["commit"], 0, MAX_OFFSET)
-    if False:
-        if target < floor or target > fetched["end"]:
-            return _skip("commit", "range")
+    if target < floor or target > fetched["end"]:
+        return _skip("commit", "range")
     material = "|".join(
-        [fetched["cluster"], fetched["principal"], fetched["topic"], str(fetched["base"])]
+        [
+            fetched["cluster"],
+            fetched["principal"],
+            fetched["topic"],
+            str(fetched["partition"]),
+            str(fetched["base"]),
+        ]
     )
     digest = hashlib.sha256(material.encode("ascii")).hexdigest()[:20]
     return {
